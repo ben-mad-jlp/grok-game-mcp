@@ -265,6 +265,54 @@ export async function replaceSheetCell(o: { sheetPath: string; replacementPath: 
   return { path: await save(`${slug(o.name || 'patched')}.png`, out), rect };
 }
 
+/**
+ * THE killer demo: one brief → a whole cohesive game's asset pack. Grok-text designs a
+ * GAME SPEC (style + characters/animations + tilesets + backgrounds + sfx + music + VO),
+ * then we set the project style and generate everything. dryRun (DEFAULT true) returns the
+ * plan + a cost estimate without spending — flip dryRun:false to build it.
+ */
+export async function generateGamePack(o: { brief: string; name?: string; dryRun?: boolean; frames?: number; angles?: number; model?: string }) {
+  const dry = o.dryRun !== false;
+  const sys = `You are a game art director. From a game brief, output JSON: {
+  "style": { "palette": ["#hex", ...6-12], "stylePromptFragment": "short aesthetic phrase", "voiceId": "eve|ara|rex|sal|leo" },
+  "characters": [ { "name": "...", "description": "...", "actions": ["idle","walk","attack","hit"] } ],   // 1-2 characters
+  "tilesets": [ "terrain description", ... ],     // 1-3 tiles
+  "backgrounds": [ "scene description" ],          // 1
+  "sfx": [ "coin pickup", "jump", "hit", ... ],   // 4-8
+  "music": [ "track brief" ],                      // 1-2
+  "voiceovers": [ { "text": "Round one. Fight!", "dspPreset": "epic-announcer" } ]  // 1-3
+}. Design a COHESIVE set for the brief (one consistent style). Keep counts modest. ONLY JSON.`;
+  const spec = await completeJson<any>(sys, o.brief, { model: o.model });
+
+  // cost estimate from the spec
+  const charActions = (spec.characters || []).reduce((n: number, c: any) => n + (c.actions?.length || 0), 0);
+  const est =
+    estimateCost('character_animations', { actions: charActions }).usd +
+    (spec.characters || []).length * estimateCost('image').usd + // reference images
+    estimateCost('tileset', { tiles: (spec.tilesets || []).length }).usd +
+    estimateCost('background', { layers: 0 }).usd * (spec.backgrounds || []).length +
+    (spec.sfx || []).length * 0 + // sfx are text-only (negligible)
+    (spec.music || []).length * 0 +
+    (spec.voiceovers || []).reduce((n: number, v: any) => n + estimateCost('voiceover', { chars: (v.text || '').length }).usd, 0);
+
+  if (dry) return { dryRun: true, spec, estimatedCostUsd: Math.round(est * 100) / 100, note: 'Re-run with dryRun:false to generate this pack.' };
+
+  if (spec.style) await setStyle(spec.style);
+  const pack: any = { brief: o.brief, style: spec.style, characters: [], tilesets: [], backgrounds: [], sfx: [], music: [], voiceovers: [] };
+  for (const c of spec.characters || []) {
+    await defineCharacter({ name: c.name, description: c.description });
+    const r = await generateCharacterAnimations({ character: c.name, actions: c.actions, frames: o.frames, angles: o.angles });
+    pack.characters.push({ name: c.name, sheets: r.sheets });
+  }
+  for (const t of spec.tilesets || []) pack.tilesets.push(await generateTileset({ prompt: t }));
+  for (const b of spec.backgrounds || []) pack.backgrounds.push(await generateBackground({ prompt: b }));
+  for (const s of spec.sfx || []) pack.sfx.push(await generateSfx(s));
+  for (const m of spec.music || []) pack.music.push(await generateMusic(typeof m === 'string' ? m : m.brief));
+  for (const v of spec.voiceovers || []) pack.voiceovers.push(await generateVoiceover(v.text, { dspPreset: v.dspPreset }));
+  await save(`${slug(o.name || o.brief.slice(0, 24))}-pack.json`, Buffer.from(JSON.stringify(pack, null, 2)));
+  return { dryRun: false, pack, outDir: outDir() };
+}
+
 async function mkdtempDir(): Promise<string> {
   const { mkdtemp } = await import('node:fs/promises');
   return mkdtemp(join(tmpdir(), 'ggm-'));
