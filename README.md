@@ -31,6 +31,12 @@ Register it with any MCP client (e.g. Claude) as a stdio server running `bun run
 | `generate_music` | loopable NES-style chiptune — Grok-text composes → pure-JS synth |
 | `apply_audio_dsp` | apply a shared DSP/effect preset to any audio file (same presets for voice/SFX/music) |
 | `list_dsp_presets` | the shared audio DSP presets |
+| `generate_vfx` | effect animation sheet (explosion/spark/smoke) — chroma or luminance (glow) key |
+| `generate_tileset` | seamless tileable tiles → tilesheet + Tiled/Godot manifest |
+| `generate_background` | scene background; optional horizontal-seamless + transparent parallax layers |
+| `define_character` / `generate_character_animations` | a reusable character (locked reference) → its whole animation set |
+| `estimate_cost` | preview the USD cost of an op before running it |
+| `replace_sheet_cell` | composite a replacement into one cell of a sheet (per-cell fixup) |
 
 ## How it works (the patterns)
 
@@ -49,10 +55,12 @@ Register it with any MCP client (e.g. Claude) as a stdio server running `bun run
 - `src/core.ts` — standalone generators that write artifacts to `out/`.
 - `src/server.ts` — the MCP server.
 
-## Status / roadmap
+## Status
 
-Ported & working: image, sprite sheet, voiceover (+DSP), SFX, music, apply-audio-dsp.
-Still to port from the collab routes into standalone `core` (the orchestration glue lives
-there): `generate_vfx`, `generate_tileset`, `generate_background`, character asset + batch,
-cost/budget, per-cell replace. The underlying `tooling/` primitives for all of these are
-already present here.
+Full parity with the collab dogfood — all 14 tools ported to standalone `core` (write to
+`out/`): image, sprite sheet, voiceover (+DSP), SFX, music, apply-audio-dsp, list-dsp-presets,
+VFX, tileset, background, define-character, character-animations, estimate-cost,
+replace-sheet-cell. `tsc` clean; image/sprite/TTS/SFX/music/tileset paths verified live.
+
+Roadmap: a UI/preview layer, OGG/MIDI export for music, neural image→3D (the visual-hull
+spike from the dogfood), and `--out` packaging niceties.

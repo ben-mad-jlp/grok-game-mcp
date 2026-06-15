@@ -17,6 +17,13 @@ const tools = [
   { name: 'generate_music', description: 'Loopable chiptune track: Grok-text → NES pattern → synth (+ optional DSP).', inputSchema: { type: 'object', properties: { brief: { type: 'string' }, bars: { type: 'number' }, dspPreset: { type: 'string' }, name: { type: 'string' } }, required: ['brief'] } },
   { name: 'apply_audio_dsp', description: 'Apply a shared DSP preset to an existing audio file (voice/sfx/music).', inputSchema: { type: 'object', properties: { audioPath: { type: 'string' }, preset: { type: 'string' }, name: { type: 'string' } }, required: ['audioPath', 'preset'] } },
   { name: 'list_dsp_presets', description: 'List the shared audio DSP presets.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'generate_vfx', description: 'Effect animation sheet (explosion/spark/smoke): Grok video → keyed (chroma or luminance for glow) → packed atlas.', inputSchema: { type: 'object', properties: { prompt: { type: 'string' }, frames: { type: 'number' }, fps: { type: 'number' }, keyMode: { type: 'string', enum: ['chroma', 'luminance'] }, pixelHeight: { type: 'number' }, loop: { type: 'boolean' }, name: { type: 'string' }, exportFormat: { type: 'string' }, palette: { type: 'array', items: { type: 'string' } } }, required: ['prompt'] } },
+  { name: 'generate_tileset', description: 'Seamless tileable tiles (prompt or tiles[]) packed into a tilesheet + manifest.', inputSchema: { type: 'object', properties: { prompt: { type: 'string' }, tiles: { type: 'array', items: { type: 'string' } }, tileSize: { type: 'number' }, columns: { type: 'number' }, heal: { type: 'boolean' }, name: { type: 'string' }, palette: { type: 'array', items: { type: 'string' } } } } },
+  { name: 'generate_background', description: 'Scene background; optional horizontally-seamless base + transparent parallax layers.', inputSchema: { type: 'object', properties: { prompt: { type: 'string' }, aspectRatio: { type: 'string' }, tileableX: { type: 'boolean' }, layers: { type: 'array', items: { type: 'string' } }, pixelHeight: { type: 'number' }, name: { type: 'string' }, palette: { type: 'array', items: { type: 'string' } } }, required: ['prompt'] } },
+  { name: 'define_character', description: 'Define a reusable character (name + description → locked reference image + optional palette).', inputSchema: { type: 'object', properties: { name: { type: 'string' }, description: { type: 'string' }, referenceImagePath: { type: 'string' }, palette: { type: 'array', items: { type: 'string' } }, generateReference: { type: 'boolean' } }, required: ['name'] } },
+  { name: 'generate_character_animations', description: "Batch a character's animation set (actions[] and/or preset fighter|platformer|topdown) — one directional sheet each, identity-locked.", inputSchema: { type: 'object', properties: { character: { type: 'string' }, actions: { type: 'array', items: { type: 'string' } }, preset: { type: 'string' }, frames: { type: 'number' }, angles: { type: 'number' }, fps: { type: 'number' }, exportFormat: { type: 'string' } }, required: ['character'] } },
+  { name: 'estimate_cost', description: 'Preview the USD cost of an op (image|sprite_sheet|character_animations|vfx|tileset|background|voiceover).', inputSchema: { type: 'object', properties: { op: { type: 'string' }, params: { type: 'object' } }, required: ['op'] } },
+  { name: 'replace_sheet_cell', description: 'Composite a replacement image into one cell of a sheet (rect or manifest cellIndex).', inputSchema: { type: 'object', properties: { sheetPath: { type: 'string' }, replacementPath: { type: 'string' }, cellIndex: { type: 'number' }, rect: { type: 'object' }, name: { type: 'string' } }, required: ['sheetPath', 'replacementPath'] } },
 ];
 
 const server = new Server({ name: 'grok-game-mcp', version: '0.1.0' }, { capabilities: { tools: {} } });
@@ -33,6 +40,13 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case 'generate_music': result = await core.generateMusic(a.brief, a); break;
       case 'apply_audio_dsp': result = await core.applyAudioDsp(a.audioPath, a.preset, a); break;
       case 'list_dsp_presets': result = { presets: core.dspPresets() }; break;
+      case 'generate_vfx': result = await core.generateVfx(a.prompt, a); break;
+      case 'generate_tileset': result = await core.generateTileset(a); break;
+      case 'generate_background': result = await core.generateBackground(a); break;
+      case 'define_character': result = await core.defineCharacter(a); break;
+      case 'generate_character_animations': result = await core.generateCharacterAnimations(a); break;
+      case 'estimate_cost': result = core.estimateCost(a.op, a.params || {}); break;
+      case 'replace_sheet_cell': result = await core.replaceSheetCell(a); break;
       default: throw new Error(`unknown tool: ${name}`);
     }
     return { content: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };

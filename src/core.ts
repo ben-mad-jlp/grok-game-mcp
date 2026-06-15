@@ -10,11 +10,13 @@ import { xaiProvider } from '../tooling/imagegen/providers/xai.ts';
 import { applyTaskPreset } from '../tooling/imagegen/prompts.ts';
 import { generateVideo } from '../tooling/imagegen/providers/xai-video.ts';
 import { extractFrames, hasFfmpeg } from '../tooling/imagegen/pipeline/frames.ts';
-import { removeBackground } from '../tooling/imagegen/pipeline/removeBg.ts';
+import { removeBackground, alphaFromLuminance } from '../tooling/imagegen/pipeline/removeBg.ts';
 import { downscale } from '../tooling/imagegen/pipeline/downscale.ts';
 import { packSheet } from '../tooling/imagegen/pipeline/packSheet.ts';
-import { sliceGrid, autocropRecenter, pickMarkerColor } from '../tooling/imagegen/pipeline/spriteSheet.ts';
+import { sliceGrid, autocropRecenter, pickMarkerColor, compositeCell } from '../tooling/imagegen/pipeline/spriteSheet.ts';
 import { normalizeExportFormats } from '../tooling/imagegen/pipeline/exporters.ts';
+import { makeSeamless } from '../tooling/imagegen/pipeline/seamless.ts';
+import { quantizeBuffer } from '../tooling/imagegen/pipeline/quantize.ts';
 import { synthesizeSpeech } from '../tooling/audiogen/providers/xai-tts.ts';
 import { completeJson } from '../tooling/audiogen/providers/xai-text.ts';
 import { renderSfxr } from '../tooling/audiogen/sfx/sfxr.ts';
@@ -37,14 +39,17 @@ export async function generateImage(prompt: string, o: { name?: string; task?: a
 }
 
 /** Directional animation sheet: grid of frozen poses on turntable pedestals → orbit → key/slice/pack. */
-export async function generateSpriteSheet(o: { character: string; animation: string; frames?: number; angles?: number; fps?: number; name?: string; exportFormat?: string | string[] }) {
+export async function generateSpriteSheet(o: { character: string; animation: string; frames?: number; angles?: number; fps?: number; name?: string; exportFormat?: string | string[]; seedImagePath?: string; palette?: string[] }) {
   if (!(await hasFfmpeg())) throw new Error('ffmpeg required');
   const frames = Math.max(2, Math.min(8, o.frames ?? 6));
   const angles = Math.max(2, Math.min(16, o.angles ?? 8));
   const cols = Math.min(6, frames), rows = Math.ceil(frames / cols);
   const gridDesc = rows > 1 ? `${rows} rows and ${cols} columns` : `a single row of ${cols}`;
   const seedPrompt = `a 2D game sprite sheet: ${gridDesc} of identical ${o.character} figures (${frames} total), evenly spaced with WIDE empty gaps, each on its OWN small round solid cyan turntable pedestal disc, each a different sequential frame of ${o.animation} (seamless loop), all identical size on a common baseline, NO text NO labels NO grid lines, flat solid chroma green background #00b140`;
-  const seed = await xaiProvider.generate(seedPrompt, { resolution: '2k', outDir: '', basename: '' });
+  // optional character-lock via img2img reference
+  let referenceImage: string | undefined;
+  if (o.seedImagePath) { const b = await readFile(o.seedImagePath); referenceImage = `data:image/png;base64,${b.toString('base64')}`; }
+  const seed = await xaiProvider.generate(seedPrompt, { resolution: '2k', outDir: '', basename: '', referenceImage });
   const s0 = seed.images[0];
   const seedBuf = s0.bytes ? Buffer.from(s0.bytes) : Buffer.from(await (await fetch(s0.url!)).arrayBuffer());
   const marker = await pickMarkerColor(seedBuf).catch(() => ({ name: 'cyan', hex: '#00ecf8' }));
@@ -55,7 +60,11 @@ export async function generateSpriteSheet(o: { character: string; animation: str
   for (const af of angleFrames) {
     const keyed = await removeBackground(af, { keyColor: '#00b140', keyColors: [marker.hex, '#3cc6e6'], tolerance: 110 });
     const sliced = await sliceGrid(keyed, rows, cols);
-    for (let p = 0; p < frames; p++) cells.push(await autocropRecenter(sliced[p] ?? sliced[sliced.length - 1], 96, 128));
+    for (let p = 0; p < frames; p++) {
+      let cell = await autocropRecenter(sliced[p] ?? sliced[sliced.length - 1], 96, 128);
+      if (o.palette?.length) cell = await quantizeBuffer(cell, o.palette);
+      cells.push(cell);
+    }
   }
   const tmp = await mkdtempDir();
   try {
@@ -102,6 +111,146 @@ export async function applyAudioDsp(audioPath: string, preset: string, o: { name
 }
 
 export function dspPresets(): string[] { return listPresets(); }
+
+/** Effect animation sheet (chroma or luminance key for glow). */
+export async function generateVfx(prompt: string, o: { frames?: number; fps?: number; keyMode?: 'chroma' | 'luminance'; pixelHeight?: number; loop?: boolean; name?: string; exportFormat?: string | string[]; palette?: string[] } = {}) {
+  if (!(await hasFfmpeg())) throw new Error('ffmpeg required');
+  const keyMode = o.keyMode === 'luminance' ? 'luminance' : 'chroma';
+  const bg = keyMode === 'luminance' ? 'pure flat solid black background #000000' : 'flat solid chroma green background #00b140';
+  const seed = await xaiProvider.generate(`${prompt}, a ${o.loop === false ? 'one-shot' : 'seamlessly looping'} 2D game visual effect, centered, ${bg}, no characters no scenery just the effect`, { resolution: '2k', outDir: '', basename: '' });
+  const s0 = seed.images[0];
+  const seedBuf = s0.bytes ? Buffer.from(s0.bytes) : Buffer.from(await (await fetch(s0.url!)).arrayBuffer());
+  const vid = await generateVideo(`${prompt}, the effect animates and ${o.loop === false ? 'plays once' : 'loops seamlessly'}, ${bg}, only the effect moves`, { seedImageUrl: `data:${s0.mimeType};base64,${seedBuf.toString('base64')}` });
+  const frames = Math.max(2, Math.min(32, o.frames ?? 8));
+  const raw = await extractFrames(vid.bytes, { count: frames });
+  const cells: Buffer[] = [];
+  for (const f of raw) {
+    let c = keyMode === 'luminance' ? await alphaFromLuminance(f, {}) : await removeBackground(f, { keyColor: '#00b140', tolerance: 100 });
+    c = await downscale(c, { pixelHeight: o.pixelHeight ?? 128 });
+    if (o.palette?.length && keyMode !== 'luminance') c = await quantizeBuffer(c, o.palette);
+    cells.push(c);
+  }
+  const tmp = await mkdtempDir();
+  try {
+    const packed = await packSheet(cells, { columns: undefined, fps: o.fps ?? 16, outPath: join(tmp, 'vfx.png'), exportFormats: normalizeExportFormats(o.exportFormat) });
+    const base = slug(o.name || prompt.slice(0, 32));
+    const atlasPath = await save(`${base}-vfx.png`, await readFile(packed.atlasPath));
+    await save(`${base}-vfx.json`, Buffer.from(JSON.stringify(packed.manifest, null, 2)));
+    return { atlasPath, frameCount: cells.length, keyMode, costUsd: vid.costUsd + seed.costUsd };
+  } finally { await rm(tmp, { recursive: true, force: true }).catch(() => {}); }
+}
+
+/** Seamless tileset packed into a tilesheet. */
+export async function generateTileset(o: { prompt?: string; tiles?: string[]; tileSize?: number; columns?: number; heal?: boolean; name?: string; palette?: string[] }) {
+  const descs = (o.tiles && o.tiles.length) ? o.tiles : (o.prompt ? [o.prompt] : []);
+  if (!descs.length) throw new Error('provide prompt or tiles[]');
+  const tileSize = o.tileSize ?? 32;
+  const cells: Buffer[] = [];
+  for (const d of descs) {
+    const gen = await xaiProvider.generate(`${d}, a seamless tileable game terrain texture tile, edges wrap on all sides, top-down, no border, fills the frame, square`, { resolution: '2k', outDir: '', basename: '' });
+    const g = gen.images[0];
+    let buf: Buffer = g.bytes ? Buffer.from(g.bytes) : Buffer.from(await (await fetch(g.url!)).arrayBuffer());
+    if (o.heal !== false) buf = await makeSeamless(buf, { axis: 'both' });
+    buf = await downscale(buf, { pixelHeight: tileSize });
+    if (o.palette?.length) buf = await quantizeBuffer(buf, o.palette);
+    cells.push(buf);
+  }
+  const tmp = await mkdtempDir();
+  try {
+    const packed = await packSheet(cells, { columns: o.columns ?? Math.min(8, cells.length), fps: 0, outPath: join(tmp, 'tileset.png') });
+    const base = slug(o.name || descs[0].slice(0, 24));
+    const atlasPath = await save(`${base}-tileset.png`, await readFile(packed.atlasPath));
+    const m = packed.manifest;
+    await save(`${base}-tileset.json`, Buffer.from(JSON.stringify({ tilewidth: m.frameWidth, tileheight: m.frameHeight, columns: m.columns, tilecount: m.count, image: `${base}-tileset.png`, tiles: m.frames }, null, 2)));
+    return { atlasPath, tileCount: cells.length };
+  } finally { await rm(tmp, { recursive: true, force: true }).catch(() => {}); }
+}
+
+/** Scene background; optional horizontal-seamless base + transparent parallax layers. */
+export async function generateBackground(o: { prompt: string; aspectRatio?: string; tileableX?: boolean; layers?: string[]; pixelHeight?: number; name?: string; palette?: string[] }) {
+  const aspect = o.aspectRatio ?? '16:9';
+  const specs = [{ desc: `${o.prompt}, full game scene background, wide establishing shot`, transparent: false, tag: 'base' },
+    ...(o.layers ?? []).map((l, i) => ({ desc: `${o.prompt}, ${l}, parallax foreground layer, isolated elements only, flat solid chroma green background #00b140`, transparent: true, tag: `layer${i + 1}` }))];
+  const out: string[] = []; let cost = 0;
+  for (const s of specs) {
+    const gen = await xaiProvider.generate(s.desc, { aspectRatio: aspect, resolution: '2k', outDir: '', basename: '' });
+    cost += gen.costUsd; const g = gen.images[0];
+    let buf: Buffer = g.bytes ? Buffer.from(g.bytes) : Buffer.from(await (await fetch(g.url!)).arrayBuffer());
+    if (s.transparent) buf = await removeBackground(buf, { keyColor: '#00b140', tolerance: 100 });
+    else if (o.tileableX) buf = await makeSeamless(buf, { axis: 'x' });
+    if (o.pixelHeight) buf = await downscale(buf, { pixelHeight: o.pixelHeight });
+    if (o.palette?.length) buf = await quantizeBuffer(buf, o.palette);
+    out.push(await save(`${slug(o.name || o.prompt.slice(0, 20))}-${s.tag}.png`, buf));
+  }
+  return { layers: out, costUsd: cost };
+}
+
+// --- characters ---
+const ACTION_PRESETS: Record<string, string[]> = {
+  fighter: ['idle', 'walk', 'attack', 'block', 'hit', 'KO'],
+  platformer: ['idle', 'run', 'jump', 'fall', 'hurt'],
+  topdown: ['idle', 'walk', 'attack', 'hurt', 'die'],
+};
+export function resolveActions(actions?: string[], preset?: string): string[] {
+  const merged = [...(preset && ACTION_PRESETS[preset] ? ACTION_PRESETS[preset] : []), ...(actions ?? [])].map((a) => String(a).trim()).filter(Boolean);
+  return [...new Set(merged)];
+}
+
+export async function defineCharacter(o: { name: string; description?: string; referenceImagePath?: string; palette?: string[]; generateReference?: boolean }) {
+  let ref = o.referenceImagePath;
+  if (!ref && o.description && o.generateReference !== false) {
+    const gen = await generateImage(`${o.description}, full body, neutral T-pose facing forward, centered, character reference, flat solid chroma green background #00b140, no ground`, { name: `${slug(o.name)}-reference` });
+    ref = gen.path;
+  }
+  const def = { name: o.name, description: o.description, referenceImagePath: ref, palette: o.palette };
+  await save(`characters/${slug(o.name)}.json`, Buffer.from(JSON.stringify(def, null, 2)));
+  return def;
+}
+
+export async function generateCharacterAnimations(o: { character: string; actions?: string[]; preset?: string; frames?: number; angles?: number; fps?: number; exportFormat?: string | string[] }) {
+  let def: any;
+  try { def = JSON.parse(await readFile(join(outDir(), 'characters', `${slug(o.character)}.json`), 'utf-8')); }
+  catch { throw new Error(`character not found: ${o.character} (define_character first)`); }
+  const actions = resolveActions(o.actions, o.preset);
+  if (!actions.length) throw new Error('no actions (pass actions[] and/or preset fighter|platformer|topdown)');
+  const sheets: any[] = []; let cost = 0;
+  for (const action of actions) {
+    const r = await generateSpriteSheet({ character: def.description || def.name, animation: action, seedImagePath: def.referenceImagePath, palette: def.palette, frames: o.frames, angles: o.angles, fps: o.fps, exportFormat: o.exportFormat, name: `${slug(def.name)}-${action}` });
+    cost += r.costUsd; sheets.push({ action, atlasPath: r.atlasPath });
+  }
+  return { character: def.name, actions, sheets, totalCostUsd: cost };
+}
+
+// --- cost / budget ---
+const UNIT = { image: 0.07, video: 0.40, tts_per_char: 4.2e-6 };
+export function estimateCost(op: string, p: Record<string, any> = {}): { usd: number; breakdown: string } {
+  const n = (v: any, d: number) => (typeof v === 'number' && v > 0 ? v : d);
+  switch (op) {
+    case 'image': case 'prop': return { usd: UNIT.image, breakdown: '1 image' };
+    case 'vfx': case 'sprite_animation': return { usd: UNIT.video, breakdown: '1 video' };
+    case 'sprite_sheet': return { usd: UNIT.image + UNIT.video, breakdown: '1 image + 1 video' };
+    case 'character_animations': { const a = n(p.actions, 1); return { usd: a * (UNIT.image + UNIT.video), breakdown: `${a} actions × (image+video)` }; }
+    case 'tileset': { const t = n(p.tiles, 1); return { usd: t * UNIT.image, breakdown: `${t} tiles` }; }
+    case 'background': { const l = 1 + n(p.layers, 0); return { usd: l * UNIT.image, breakdown: `${l} layer(s)` }; }
+    case 'voiceover': { const c = n(p.chars, 50); return { usd: c * UNIT.tts_per_char, breakdown: `${c} chars` }; }
+    default: return { usd: 0, breakdown: 'unknown op' };
+  }
+}
+
+/** Replace one cell of a packed sheet with a replacement image (rect or manifest cellIndex). */
+export async function replaceSheetCell(o: { sheetPath: string; replacementPath: string; cellIndex?: number; rect?: { x: number; y: number; w: number; h: number }; name?: string }) {
+  let rect = o.rect;
+  if (!rect && typeof o.cellIndex === 'number') {
+    try {
+      const m = JSON.parse(await readFile(o.sheetPath.replace(/\.[^.]+$/, '') + '.json', 'utf-8'));
+      const fr = (m.frames || m.tiles || [])[o.cellIndex];
+      if (fr) rect = { x: fr.x, y: fr.y, w: fr.w, h: fr.h };
+    } catch { /* no manifest */ }
+  }
+  if (!rect) throw new Error('provide rect {x,y,w,h} or a resolvable cellIndex');
+  const out = await compositeCell(await readFile(o.sheetPath), await readFile(o.replacementPath), rect);
+  return { path: await save(`${slug(o.name || 'patched')}.png`, out), rect };
+}
 
 async function mkdtempDir(): Promise<string> {
   const { mkdtemp } = await import('node:fs/promises');
