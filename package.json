@@ -1,0 +1,21 @@
+{
+  "name": "grok-game-mcp",
+  "version": "0.1.0",
+  "description": "Grok-powered game-asset generation as an MCP server — sprites, animations, turnarounds, tilesets, props, backgrounds, VFX, voiceover (Grok TTS), chiptune SFX + music, and a shared audio DSP layer. Pure-TS render (jimp + ffmpeg).",
+  "type": "module",
+  "bin": { "grok-game-mcp": "src/server.ts" },
+  "scripts": {
+    "mcp": "bun run src/server.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "jimp": "^1.6.1",
+    "ffmpeg-static": "^5.3.0",
+    "ffprobe-static": "^3.1.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0",
+    "@types/node": "^22.0.0"
+  }
+}
