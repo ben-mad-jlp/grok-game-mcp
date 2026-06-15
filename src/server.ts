@@ -22,6 +22,8 @@ const tools = [
   { name: 'generate_background', description: 'Scene background; optional horizontally-seamless base + transparent parallax layers.', inputSchema: { type: 'object', properties: { prompt: { type: 'string' }, aspectRatio: { type: 'string' }, tileableX: { type: 'boolean' }, layers: { type: 'array', items: { type: 'string' } }, pixelHeight: { type: 'number' }, name: { type: 'string' }, palette: { type: 'array', items: { type: 'string' } } }, required: ['prompt'] } },
   { name: 'define_character', description: 'Define a reusable character (name + description → locked reference image + optional palette).', inputSchema: { type: 'object', properties: { name: { type: 'string' }, description: { type: 'string' }, referenceImagePath: { type: 'string' }, palette: { type: 'array', items: { type: 'string' } }, generateReference: { type: 'boolean' } }, required: ['name'] } },
   { name: 'generate_character_animations', description: "Batch a character's animation set (actions[] and/or preset fighter|platformer|topdown) — one directional sheet each, identity-locked.", inputSchema: { type: 'object', properties: { character: { type: 'string' }, actions: { type: 'array', items: { type: 'string' } }, preset: { type: 'string' }, frames: { type: 'number' }, angles: { type: 'number' }, fps: { type: 'number' }, exportFormat: { type: 'string' } }, required: ['character'] } },
+  { name: 'set_style', description: 'Set the project style applied to ALL assets for cohesion: palette (hex[]), stylePromptFragment (e.g. "16-bit SNES, muted earth tones"), voiceId. Persisted.', inputSchema: { type: 'object', properties: { palette: { type: 'array', items: { type: 'string' } }, stylePromptFragment: { type: 'string' }, voiceId: { type: 'string' } } } },
+  { name: 'get_style', description: 'Read the current project style.', inputSchema: { type: 'object', properties: {} } },
   { name: 'estimate_cost', description: 'Preview the USD cost of an op (image|sprite_sheet|character_animations|vfx|tileset|background|voiceover).', inputSchema: { type: 'object', properties: { op: { type: 'string' }, params: { type: 'object' } }, required: ['op'] } },
   { name: 'replace_sheet_cell', description: 'Composite a replacement image into one cell of a sheet (rect or manifest cellIndex).', inputSchema: { type: 'object', properties: { sheetPath: { type: 'string' }, replacementPath: { type: 'string' }, cellIndex: { type: 'number' }, rect: { type: 'object' }, name: { type: 'string' } }, required: ['sheetPath', 'replacementPath'] } },
 ];
@@ -45,6 +47,8 @@ server.setRequestHandler(CallToolRequestSchema, async (req) => {
       case 'generate_background': result = await core.generateBackground(a); break;
       case 'define_character': result = await core.defineCharacter(a); break;
       case 'generate_character_animations': result = await core.generateCharacterAnimations(a); break;
+      case 'set_style': result = await core.setStyle(a); break;
+      case 'get_style': result = await core.loadStyle(); break;
       case 'estimate_cost': result = core.estimateCost(a.op, a.params || {}); break;
       case 'replace_sheet_cell': result = await core.replaceSheetCell(a); break;
       default: throw new Error(`unknown tool: ${name}`);

@@ -22,8 +22,11 @@ import { completeJson } from '../tooling/audiogen/providers/xai-text.ts';
 import { renderSfxr } from '../tooling/audiogen/sfx/sfxr.ts';
 import { renderChiptune } from '../tooling/audiogen/music/chiptune.ts';
 import { applyChain, listPresets } from '../tooling/audiogen/dsp.ts';
+import { outDir } from './paths.ts';
+import { loadStyle, applyStyleToPrompt, setStyle, type ProjectStyle } from './style.ts';
 
-export function outDir(): string { return process.env.GROK_GAME_OUT || join(process.cwd(), 'out'); }
+export { outDir };
+export { loadStyle, setStyle, type ProjectStyle };
 const slug = (s: string) => s.replace(/[^a-z0-9]+/gi, '-').replace(/^-+|-+$/g, '').toLowerCase() || 'asset';
 async function save(name: string, buf: Buffer): Promise<string> {
   const dir = outDir(); await mkdir(dir, { recursive: true });
@@ -31,7 +34,8 @@ async function save(name: string, buf: Buffer): Promise<string> {
 }
 
 export async function generateImage(prompt: string, o: { name?: string; task?: any; resolution?: '1k' | '2k'; aspectRatio?: string } = {}) {
-  const r = await xaiProvider.generate(applyTaskPreset(prompt, o.task), { task: o.task, resolution: o.resolution ?? '2k', aspectRatio: o.aspectRatio, outDir: '', basename: '' });
+  const style = await loadStyle();
+  const r = await xaiProvider.generate(applyStyleToPrompt(applyTaskPreset(prompt, o.task), style), { task: o.task, resolution: o.resolution ?? '2k', aspectRatio: o.aspectRatio, outDir: '', basename: '' });
   const g = r.images[0];
   const buf = g.bytes ? Buffer.from(g.bytes) : Buffer.from(await (await fetch(g.url!)).arrayBuffer());
   const path = await save(`${slug(o.name || prompt.slice(0, 40))}.${g.mimeType.includes('png') ? 'png' : 'jpg'}`, buf);
@@ -49,7 +53,9 @@ export async function generateSpriteSheet(o: { character: string; animation: str
   // optional character-lock via img2img reference
   let referenceImage: string | undefined;
   if (o.seedImagePath) { const b = await readFile(o.seedImagePath); referenceImage = `data:image/png;base64,${b.toString('base64')}`; }
-  const seed = await xaiProvider.generate(seedPrompt, { resolution: '2k', outDir: '', basename: '', referenceImage });
+  const style = await loadStyle();
+  const palette = o.palette ?? style.palette;
+  const seed = await xaiProvider.generate(applyStyleToPrompt(seedPrompt, style), { resolution: '2k', outDir: '', basename: '', referenceImage });
   const s0 = seed.images[0];
   const seedBuf = s0.bytes ? Buffer.from(s0.bytes) : Buffer.from(await (await fetch(s0.url!)).arrayBuffer());
   const marker = await pickMarkerColor(seedBuf).catch(() => ({ name: 'cyan', hex: '#00ecf8' }));
@@ -62,7 +68,7 @@ export async function generateSpriteSheet(o: { character: string; animation: str
     const sliced = await sliceGrid(keyed, rows, cols);
     for (let p = 0; p < frames; p++) {
       let cell = await autocropRecenter(sliced[p] ?? sliced[sliced.length - 1], 96, 128);
-      if (o.palette?.length) cell = await quantizeBuffer(cell, o.palette);
+      if (palette?.length) cell = await quantizeBuffer(cell, palette);
       cells.push(cell);
     }
   }
@@ -79,7 +85,8 @@ export async function generateSpriteSheet(o: { character: string; animation: str
 
 export async function generateVoiceover(text: string, o: { voiceId?: string; speed?: number; dspPreset?: string; codec?: 'mp3' | 'wav'; name?: string } = {}) {
   const codec = o.codec ?? 'mp3';
-  const tts = await synthesizeSpeech(text, { voiceId: o.voiceId, speed: o.speed, codec });
+  const style = await loadStyle();
+  const tts = await synthesizeSpeech(text, { voiceId: o.voiceId ?? style.voiceId, speed: o.speed, codec });
   let buf: Buffer = Buffer.from(tts.bytes);
   if (o.dspPreset) buf = await applyChain(buf, { preset: o.dspPreset, codec });
   const path = await save(`${slug(o.name || text.slice(0, 32))}.${codec}`, buf);
@@ -117,7 +124,9 @@ export async function generateVfx(prompt: string, o: { frames?: number; fps?: nu
   if (!(await hasFfmpeg())) throw new Error('ffmpeg required');
   const keyMode = o.keyMode === 'luminance' ? 'luminance' : 'chroma';
   const bg = keyMode === 'luminance' ? 'pure flat solid black background #000000' : 'flat solid chroma green background #00b140';
-  const seed = await xaiProvider.generate(`${prompt}, a ${o.loop === false ? 'one-shot' : 'seamlessly looping'} 2D game visual effect, centered, ${bg}, no characters no scenery just the effect`, { resolution: '2k', outDir: '', basename: '' });
+  const style = await loadStyle();
+  const palette = o.palette ?? style.palette;
+  const seed = await xaiProvider.generate(applyStyleToPrompt(`${prompt}, a ${o.loop === false ? 'one-shot' : 'seamlessly looping'} 2D game visual effect, centered, ${bg}, no characters no scenery just the effect`, style), { resolution: '2k', outDir: '', basename: '' });
   const s0 = seed.images[0];
   const seedBuf = s0.bytes ? Buffer.from(s0.bytes) : Buffer.from(await (await fetch(s0.url!)).arrayBuffer());
   const vid = await generateVideo(`${prompt}, the effect animates and ${o.loop === false ? 'plays once' : 'loops seamlessly'}, ${bg}, only the effect moves`, { seedImageUrl: `data:${s0.mimeType};base64,${seedBuf.toString('base64')}` });
@@ -127,7 +136,7 @@ export async function generateVfx(prompt: string, o: { frames?: number; fps?: nu
   for (const f of raw) {
     let c = keyMode === 'luminance' ? await alphaFromLuminance(f, {}) : await removeBackground(f, { keyColor: '#00b140', tolerance: 100 });
     c = await downscale(c, { pixelHeight: o.pixelHeight ?? 128 });
-    if (o.palette?.length && keyMode !== 'luminance') c = await quantizeBuffer(c, o.palette);
+    if (palette?.length && keyMode !== 'luminance') c = await quantizeBuffer(c, palette);
     cells.push(c);
   }
   const tmp = await mkdtempDir();
@@ -145,14 +154,16 @@ export async function generateTileset(o: { prompt?: string; tiles?: string[]; ti
   const descs = (o.tiles && o.tiles.length) ? o.tiles : (o.prompt ? [o.prompt] : []);
   if (!descs.length) throw new Error('provide prompt or tiles[]');
   const tileSize = o.tileSize ?? 32;
+  const style = await loadStyle();
+  const palette = o.palette ?? style.palette;
   const cells: Buffer[] = [];
   for (const d of descs) {
-    const gen = await xaiProvider.generate(`${d}, a seamless tileable game terrain texture tile, edges wrap on all sides, top-down, no border, fills the frame, square`, { resolution: '2k', outDir: '', basename: '' });
+    const gen = await xaiProvider.generate(applyStyleToPrompt(`${d}, a seamless tileable game terrain texture tile, edges wrap on all sides, top-down, no border, fills the frame, square`, style), { resolution: '2k', outDir: '', basename: '' });
     const g = gen.images[0];
     let buf: Buffer = g.bytes ? Buffer.from(g.bytes) : Buffer.from(await (await fetch(g.url!)).arrayBuffer());
     if (o.heal !== false) buf = await makeSeamless(buf, { axis: 'both' });
     buf = await downscale(buf, { pixelHeight: tileSize });
-    if (o.palette?.length) buf = await quantizeBuffer(buf, o.palette);
+    if (palette?.length) buf = await quantizeBuffer(buf, palette);
     cells.push(buf);
   }
   const tmp = await mkdtempDir();
@@ -171,15 +182,17 @@ export async function generateBackground(o: { prompt: string; aspectRatio?: stri
   const aspect = o.aspectRatio ?? '16:9';
   const specs = [{ desc: `${o.prompt}, full game scene background, wide establishing shot`, transparent: false, tag: 'base' },
     ...(o.layers ?? []).map((l, i) => ({ desc: `${o.prompt}, ${l}, parallax foreground layer, isolated elements only, flat solid chroma green background #00b140`, transparent: true, tag: `layer${i + 1}` }))];
+  const style = await loadStyle();
+  const palette = o.palette ?? style.palette;
   const out: string[] = []; let cost = 0;
   for (const s of specs) {
-    const gen = await xaiProvider.generate(s.desc, { aspectRatio: aspect, resolution: '2k', outDir: '', basename: '' });
+    const gen = await xaiProvider.generate(applyStyleToPrompt(s.desc, style), { aspectRatio: aspect, resolution: '2k', outDir: '', basename: '' });
     cost += gen.costUsd; const g = gen.images[0];
     let buf: Buffer = g.bytes ? Buffer.from(g.bytes) : Buffer.from(await (await fetch(g.url!)).arrayBuffer());
     if (s.transparent) buf = await removeBackground(buf, { keyColor: '#00b140', tolerance: 100 });
     else if (o.tileableX) buf = await makeSeamless(buf, { axis: 'x' });
     if (o.pixelHeight) buf = await downscale(buf, { pixelHeight: o.pixelHeight });
-    if (o.palette?.length) buf = await quantizeBuffer(buf, o.palette);
+    if (palette?.length) buf = await quantizeBuffer(buf, palette);
     out.push(await save(`${slug(o.name || o.prompt.slice(0, 20))}-${s.tag}.png`, buf));
   }
   return { layers: out, costUsd: cost };
