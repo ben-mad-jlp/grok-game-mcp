@@ -21,6 +21,8 @@ import { synthesizeSpeech } from '../tooling/audiogen/providers/xai-tts.ts';
 import { completeJson } from '../tooling/audiogen/providers/xai-text.ts';
 import { renderSfxr } from '../tooling/audiogen/sfx/sfxr.ts';
 import { renderChiptune } from '../tooling/audiogen/music/chiptune.ts';
+import { patternToMidi } from '../tooling/audiogen/music/midi.ts';
+import { transcodeAudio } from '../tooling/audiogen/transcode.ts';
 import { applyChain, listPresets } from '../tooling/audiogen/dsp.ts';
 import { outDir } from './paths.ts';
 import { loadStyle, applyStyleToPrompt, setStyle, type ProjectStyle } from './style.ts';
@@ -101,14 +103,20 @@ export async function generateSfx(description: string, o: { dspPreset?: string; 
   return { path: await save(`${slug(o.name || description.slice(0, 32))}.wav`, buf), params };
 }
 
-export async function generateMusic(brief: string, o: { bars?: number; dspPreset?: string; name?: string } = {}) {
+export async function generateMusic(brief: string, o: { bars?: number; dspPreset?: string; name?: string; format?: 'wav' | 'ogg' | 'mp3'; midi?: boolean } = {}) {
   const bars = Math.max(1, Math.min(16, o.bars ?? 4));
+  const format = o.format ?? 'ogg';
   const sys = `Output JSON {bpm,beats,masterVol,channels:[{wave:'square'|'triangle'|'saw'|'noise',duty?,notes:[{note:'C4'|midi,start,dur,vol?}]}]}. Compose a ${bars}-bar (${bars * 4} beat) LOOPABLE NES chiptune (square lead + triangle bass + optional noise) for the brief. ONLY JSON.`;
   const pat = await completeJson<any>(sys, brief);
   pat.beats = pat.beats ?? bars * 4;
   let buf: Buffer = renderChiptune(pat);
   if (o.dspPreset) buf = await applyChain(buf, { preset: o.dspPreset, codec: 'wav' });
-  return { path: await save(`${slug(o.name || brief.slice(0, 32))}.wav`, buf), bpm: pat.bpm };
+  buf = await transcodeAudio(buf, format);
+  const base = slug(o.name || brief.slice(0, 32));
+  const path = await save(`${base}.${format}`, buf);
+  let midiPath: string | undefined;
+  if (o.midi !== false) midiPath = await save(`${base}.mid`, patternToMidi(pat));
+  return { path, midiPath, bpm: pat.bpm };
 }
 
 export async function applyAudioDsp(audioPath: string, preset: string, o: { name?: string } = {}) {

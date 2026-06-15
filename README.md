@@ -37,6 +37,11 @@ Register it with any MCP client (e.g. Claude) as a stdio server running `bun run
 | `define_character` / `generate_character_animations` | a reusable character (locked reference) → its whole animation set |
 | `estimate_cost` | preview the USD cost of an op before running it |
 | `replace_sheet_cell` | composite a replacement into one cell of a sheet (per-cell fixup) |
+| `generate_game_pack` | **one brief → a whole cohesive asset pack** (style + characters + tiles + bg + SFX + music + VO); dry-run by default |
+| `set_style` / `get_style` | the project style (palette + prompt fragment + voice) applied to every asset |
+
+Music exports OGG/MP3/WAV (default OGG) + a `.mid` sidecar. Run `bun run preview` for a local
+gallery (animate sheets, play audio, A/B the DSP presets).
 
 ## How it works (the patterns)
 
@@ -62,5 +67,7 @@ Full parity with the collab dogfood — all 14 tools ported to standalone `core`
 VFX, tileset, background, define-character, character-animations, estimate-cost,
 replace-sheet-cell. `tsc` clean; image/sprite/TTS/SFX/music/tileset paths verified live.
 
-Roadmap: a UI/preview layer, OGG/MIDI export for music, neural image→3D (the visual-hull
-spike from the dogfood), and `--out` packaging niceties.
+Roadmap done: preview gallery, project-style cohesion, `generate_game_pack` meta-tool,
+music OGG/MIDI export. Remaining: neural image→3D (the visual-hull spike — port the pure-TS
+hull as an optional tool; hosted neural only if a 3D game needs it) and `--out` packaging
+(per-asset folders, a pack index/zip).
