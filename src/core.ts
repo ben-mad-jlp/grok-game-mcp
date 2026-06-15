@@ -127,6 +127,28 @@ export async function applyAudioDsp(audioPath: string, preset: string, o: { name
 
 export function dspPresets(): string[] { return listPresets(); }
 
+/** Catalog everything in the output dir (for an agent/engine to consume) + write index.json. */
+export async function listAssets(): Promise<any> {
+  const { readdir } = await import('node:fs/promises');
+  const dir = outDir();
+  let files: string[] = [];
+  try { files = await readdir(dir); } catch { return { images: [], sheets: [], audio: [], midi: [], packs: [], characters: [] }; }
+  const names = new Set(files);
+  const cat: any = { images: [], sheets: [], audio: [], midi: [], packs: [], characters: [] };
+  for (const f of files) {
+    const e = f.toLowerCase().slice(f.lastIndexOf('.'));
+    if (['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(e)) {
+      (names.has(f.replace(/\.[^.]+$/, '') + '.json') ? cat.sheets : cat.images).push(f);
+    } else if (['.mp3', '.wav', '.ogg'].includes(e)) cat.audio.push(f);
+    else if (e === '.mid') cat.midi.push(f);
+    else if (e === '.json' && f.endsWith('-pack.json')) cat.packs.push(f);
+  }
+  try { for (const c of await readdir(join(dir, 'characters'))) if (c.endsWith('.json')) cat.characters.push(`characters/${c}`); } catch { /* none */ }
+  cat.outDir = dir;
+  await save('index.json', Buffer.from(JSON.stringify(cat, null, 2)));
+  return cat;
+}
+
 /** Effect animation sheet (chroma or luminance key for glow). */
 export async function generateVfx(prompt: string, o: { frames?: number; fps?: number; keyMode?: 'chroma' | 'luminance'; pixelHeight?: number; loop?: boolean; name?: string; exportFormat?: string | string[]; palette?: string[] } = {}) {
   if (!(await hasFfmpeg())) throw new Error('ffmpeg required');
