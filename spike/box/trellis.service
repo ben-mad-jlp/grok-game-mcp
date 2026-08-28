@@ -1,0 +1,15 @@
+[Unit]
+Description=grok-game-mcp TRELLIS image-to-3D service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/Projects/ml/grok3d/start_trellis.sh
+Restart=always
+RestartSec=5
+# keep the model in VRAM; give long startup grace for weight load
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target
