@@ -4,7 +4,7 @@
  * server + CLI. Mirrors the orchestrations proven in the collab dogfood.
  */
 import { mkdir, writeFile, readFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { xaiProvider } from '../tooling/imagegen/providers/xai.ts';
 import { applyTaskPreset } from '../tooling/imagegen/prompts.ts';
@@ -13,7 +13,7 @@ import { extractFrames, hasFfmpeg } from '../tooling/imagegen/pipeline/frames.ts
 import { removeBackground, alphaFromLuminance } from '../tooling/imagegen/pipeline/removeBg.ts';
 import { downscale } from '../tooling/imagegen/pipeline/downscale.ts';
 import { packSheet } from '../tooling/imagegen/pipeline/packSheet.ts';
-import { sliceGrid, autocropRecenter, pickMarkerColor, compositeCell } from '../tooling/imagegen/pipeline/spriteSheet.ts';
+import { sliceGrid, autocropRecenter, pickMarkerColor, compositeCell, MARKER_CANDIDATES } from '../tooling/imagegen/pipeline/spriteSheet.ts';
 import { normalizeExportFormats } from '../tooling/imagegen/pipeline/exporters.ts';
 import { makeSeamless } from '../tooling/imagegen/pipeline/seamless.ts';
 import { quantizeBuffer } from '../tooling/imagegen/pipeline/quantize.ts';
@@ -45,31 +45,59 @@ export async function generateImage(prompt: string, o: { name?: string; task?: a
 }
 
 /** Directional animation sheet: grid of frozen poses on turntable pedestals → orbit → key/slice/pack. */
-export async function generateSpriteSheet(o: { character: string; animation: string; frames?: number; angles?: number; fps?: number; name?: string; exportFormat?: string | string[]; seedImagePath?: string; palette?: string[] }) {
+/** Resolve a caller-supplied pedestal color (a MARKER_CANDIDATES name, or a #hex) → {name,hex}. */
+function resolvePedestalColor(c?: string): { name: string; hex: string } | null {
+  if (!c) return null;
+  const byName = MARKER_CANDIDATES.find(m => m.name === c.toLowerCase());
+  if (byName) return { name: byName.name, hex: byName.hex };
+  if (/^#?[0-9a-fA-F]{6}$/.test(c)) return { name: 'marker', hex: c.startsWith('#') ? c : `#${c}` };
+  return null;
+}
+
+export async function generateSpriteSheet(o: { character: string; animation: string; frames?: number; angles?: number; fps?: number; name?: string; exportFormat?: string | string[]; seedImagePath?: string; pedestalColor?: string; cellWidth?: number; cellHeight?: number; maxCols?: number; palette?: string[] }) {
   if (!(await hasFfmpeg())) throw new Error('ffmpeg required');
   const frames = Math.max(2, Math.min(8, o.frames ?? 6));
   const angles = Math.max(2, Math.min(16, o.angles ?? 8));
-  const cols = Math.min(6, frames), rows = Math.ceil(frames / cols);
+  // Per-frame cell resolution. The orbit video is 720p, so each sliced pose holds a
+  // ~360px-tall character — keep that detail instead of crushing it. Default 288×384
+  // (3× the old hard-coded 96×128); autocrop only scales DOWN, so this never fakes detail.
+  const cellH = Math.max(64, Math.round(o.cellHeight ?? 384));
+  const cellW = Math.max(48, Math.round(o.cellWidth ?? cellH * 0.75));
+  // Grid layout for the orbit. A near-square grid (default max 3 cols) makes each
+  // figure LARGER in the 720p video frame → more real pixels per pose than a single
+  // wide row. This is the true resolution lever (cellHeight only preserves what's there).
+  const maxCols = Math.max(1, Math.min(6, o.maxCols ?? 3));
+  const cols = Math.min(maxCols, frames), rows = Math.ceil(frames / cols);
   const gridDesc = rows > 1 ? `${rows} rows and ${cols} columns` : `a single row of ${cols}`;
-  const seedPrompt = `a 2D game sprite sheet: ${gridDesc} of identical ${o.character} figures (${frames} total), evenly spaced with WIDE empty gaps, each on its OWN small round solid cyan turntable pedestal disc, each a different sequential frame of ${o.animation} (seamless loop), all identical size on a common baseline, NO text NO labels NO grid lines, flat solid chroma green background #00b140`;
   // optional character-lock via img2img reference
   let referenceImage: string | undefined;
-  if (o.seedImagePath) { const b = await readFile(o.seedImagePath); referenceImage = `data:image/png;base64,${b.toString('base64')}`; }
+  let refBuf: Buffer | undefined;
+  if (o.seedImagePath) { refBuf = await readFile(o.seedImagePath); referenceImage = `data:image/png;base64,${refBuf.toString('base64')}`; }
+
+  // Pick a pivot-pedestal color that CONTRASTS this subject, so keying it out never
+  // eats the character. Caller override > most-absent-from-reference > magenta default.
+  // (Previously the pedestal was hard-coded cyan AND keyed with a hard-coded cyan — which
+  // ate icy/cyan/white subjects like the shark, whose body sat right in the key color.)
+  const pedestal = resolvePedestalColor(o.pedestalColor)
+    ?? (refBuf ? await pickMarkerColor(refBuf).catch(() => null) : null)
+    ?? { name: 'magenta', hex: '#ff10e0' };
+
+  const seedPrompt = `a 2D game sprite sheet: ${gridDesc} of identical ${o.character} figures (${frames} total), evenly spaced with WIDE empty gaps, each on its OWN small round solid ${pedestal.name} turntable pedestal disc (${pedestal.hex}), each a different sequential frame of ${o.animation} (seamless loop), all identical size on a common baseline, NO text NO labels NO grid lines, flat solid chroma green background #00b140`;
   const style = await loadStyle();
   const palette = o.palette ?? style.palette;
   const seed = await xaiProvider.generate(applyStyleToPrompt(seedPrompt, style), { resolution: '2k', outDir: '', basename: '', referenceImage });
   const s0 = seed.images[0];
   const seedBuf = s0.bytes ? Buffer.from(s0.bytes) : Buffer.from(await (await fetch(s0.url!)).arrayBuffer());
-  const marker = await pickMarkerColor(seedBuf).catch(() => ({ name: 'cyan', hex: '#00ecf8' }));
-  const orbit = `${frames} frozen plastic action figures of ${o.character}, in ${gridDesc}, each on its OWN motorized turntable pedestal spinning in place; the figures are solid statues whose poses NEVER change, only the pedestals rotate, one full 360 revolution showing front/side/back; stay evenly spaced. Flat solid green background.`;
+  const orbit = `${frames} frozen plastic action figures of ${o.character}, in ${gridDesc}, each on its OWN motorized ${pedestal.name} turntable pedestal spinning in place; the figures are solid statues whose poses NEVER change, only the pedestals rotate, one full 360 revolution showing front/side/back; stay evenly spaced. Flat solid green background.`;
   const video = await generateVideo(orbit, { seedImageUrl: `data:${s0.mimeType};base64,${seedBuf.toString('base64')}` });
   const angleFrames = await extractFrames(video.bytes, { count: angles });
   const cells: Buffer[] = [];
   for (const af of angleFrames) {
-    const keyed = await removeBackground(af, { keyColor: '#00b140', keyColors: [marker.hex, '#3cc6e6'], tolerance: 110 });
+    // Key out only the green chroma bg + the chosen (contrasting) pedestal color.
+    const keyed = await removeBackground(af, { keyColor: '#00b140', keyColors: [pedestal.hex], tolerance: 110 });
     const sliced = await sliceGrid(keyed, rows, cols);
     for (let p = 0; p < frames; p++) {
-      let cell = await autocropRecenter(sliced[p] ?? sliced[sliced.length - 1], 96, 128);
+      let cell = await autocropRecenter(sliced[p] ?? sliced[sliced.length - 1], cellW, cellH);
       if (palette?.length) cell = await quantizeBuffer(cell, palette);
       cells.push(cell);
     }
@@ -276,6 +304,7 @@ export function estimateCost(op: string, p: Record<string, any> = {}): { usd: nu
     case 'tileset': { const t = n(p.tiles, 1); return { usd: t * UNIT.image, breakdown: `${t} tiles` }; }
     case 'background': { const l = 1 + n(p.layers, 0); return { usd: l * UNIT.image, breakdown: `${l} layer(s)` }; }
     case 'voiceover': { const c = n(p.chars, 50); return { usd: c * UNIT.tts_per_char, breakdown: `${c} chars` }; }
+    case '3d_model': { const img = p.imagePath || p.imagePaths ? 0 : UNIT.image; return { usd: img, breakdown: img ? '1 seed image + local GPU ($0)' : 'provided image(s) + local GPU ($0)' }; }
     default: return { usd: 0, breakdown: 'unknown op' };
   }
 }
@@ -343,7 +372,184 @@ export async function generateGamePack(o: { brief: string; name?: string; dryRun
   return { dryRun: false, pack, outDir: outDir() };
 }
 
+// --- 3D model generation (neural image-to-3D on a LAN GPU box running TRELLIS) ---
+/** Base URL of the TRELLIS image-to-3D service. Override via GROK_GAME_3D_URL. */
+const trellisUrl = () => (process.env.GROK_GAME_3D_URL || 'http://192.168.1.123:8077').replace(/\/$/, '');
+
+/** Health-check the 3D service (used by dryRun + as a guard). Never throws. */
+export async function model3dHealth(): Promise<any> {
+  const url = trellisUrl();
+  try {
+    const r = await fetch(`${url}/health`, { signal: AbortSignal.timeout(5000) });
+    return r.ok ? { url, ...(await r.json() as Record<string, unknown>) } : { url, status: 'error', code: r.status };
+  } catch (e: any) { return { url, status: 'unreachable', error: e.message }; }
+}
+
+/**
+ * Brief/image → a textured 3D mesh (GLB) game asset, via a neural image-to-3D model
+ * (TRELLIS) running on a LAN GPU box. Grok generates the seed still here; the heavy 3D
+ * reconstruction runs on the box (nothing leaves the network). Pass `imagePaths` (2+) for
+ * multi-view (back is observed, not inferred). dryRun (DEFAULT true) returns the plan +
+ * service health + cost without spending.
+ */
+export async function generate3dModel(o: {
+  brief?: string; imagePath?: string; imagePaths?: string[]; name?: string;
+  seed?: number; simplify?: number; textureSize?: number; dryRun?: boolean;
+  character?: boolean; rig?: boolean;
+}) {
+  const dry = o.dryRun !== false;
+  const url = trellisUrl();
+  const haveImages = Boolean(o.imagePaths?.length || o.imagePath);
+  if (dry) {
+    return {
+      dryRun: true,
+      service: await model3dHealth(),
+      plan: [
+        haveImages ? 'use provided image(s) as the seed view(s)' : `Grok: generate a seed still from the brief on a neutral background`,
+        `POST seed view(s) → ${url}/generate (TRELLIS image-to-3D on the GPU box)`,
+        'save the returned textured GLB to the output dir',
+      ],
+      multiview: (o.imagePaths?.length ?? 0) > 1,
+      estimatedCostUsd: haveImages ? 0 : UNIT.image,
+      note: 'Local GPU reconstruction is $0. Re-run with dryRun:false to build.',
+    };
+  }
+
+  // Resolve seed view(s): explicit images win, else generate one from the brief.
+  let imgPaths: string[] = [];
+  let costUsd = 0;
+  if (o.imagePaths?.length) imgPaths = o.imagePaths;
+  else if (o.imagePath) imgPaths = [o.imagePath];
+  else if (o.brief) {
+    // `character` appends rig-friendly guidance: a symmetric T-pose, no held props, full body
+    // — which reconstructs into a clean, riggable base mesh (proven far better than action poses).
+    const seedPrompt = o.character
+      ? `${o.brief}, a single full-body character standing in a symmetric T-pose with both arms extended straight out horizontally to the sides, legs straight feet together, facing forward, NO held items NO accessories NO props, even soft studio lighting, a plain flat neutral background, no other objects, no text`
+      : `${o.brief}, a single 3D game asset, the whole object centered and fully visible, even soft studio lighting, a plain flat neutral background, no other objects, no text`;
+    const img = await generateImage(seedPrompt, { name: `${slug(o.name || o.brief.slice(0, 24))}-seed` });
+    imgPaths = [img.path];
+    costUsd += img.costUsd ?? UNIT.image;
+  } else throw new Error('provide brief, imagePath, or imagePaths');
+
+  const form = new FormData();
+  for (const p of imgPaths) {
+    const buf = await readFile(p);
+    form.append('images', new Blob([new Uint8Array(buf)], { type: 'image/png' }), basename(p));
+  }
+  form.append('seed', String(o.seed ?? 1));
+  form.append('simplify', String(o.simplify ?? 0.95));
+  form.append('texture_size', String(o.textureSize ?? 1024));
+
+  const res = await fetch(`${url}/generate`, { method: 'POST', body: form, signal: AbortSignal.timeout(600_000) });
+  if (!res.ok) throw new Error(`3D service ${res.status} at ${url}: ${await res.text().catch(() => '')}`.trim());
+  const glb = Buffer.from(await res.arrayBuffer());
+  const path = await save(`${slug(o.name || o.brief || 'model')}.glb`, glb);
+  const result: any = { dryRun: false, path, views: imgPaths.length, multiview: imgPaths.length > 1, seedImages: imgPaths, bytes: glb.length, costUsd };
+  if (o.rig) {
+    result.rigged = await rigModel({ glbPath: path, name: o.name || (o.brief ? slug(o.brief.slice(0, 24)) : 'model'), dryRun: false });
+  }
+  return result;
+}
+
+// --- auto-rigging (UniRig skeleton + Blender bone-heat weights on the LAN GPU box) ---
+const rigUrl = () => (process.env.GROK_GAME_RIG_URL || 'http://192.168.1.123:8078').replace(/\/$/, '');
+
+/** Health-check the rig service. Never throws. */
+export async function rigHealth(): Promise<any> {
+  const url = rigUrl();
+  try {
+    const r = await fetch(`${url}/health`, { signal: AbortSignal.timeout(5000) });
+    return r.ok ? { url, ...(await r.json() as Record<string, unknown>) } : { url, status: 'error', code: r.status };
+  } catch (e: any) { return { url, status: 'unreachable', error: e.message }; }
+}
+
+/**
+ * Auto-rig a mesh GLB → a rigged, skinned character (UniRig neural skeleton + Blender bone-heat
+ * weights, on the GPU box). Returns the rigged file path. fmt 'glb' (web/collab) or 'fbx'
+ * (game engines / Mixamo). Best on a T-pose humanoid (see generate_3d_model character:true).
+ */
+export async function rigModel(o: { glbPath: string; name?: string; facesTarget?: number; fmt?: 'glb' | 'fbx'; dryRun?: boolean }) {
+  const dry = o.dryRun !== false;
+  const url = rigUrl();
+  const fmt = o.fmt ?? 'glb';
+  if (dry) {
+    return { dryRun: true, service: await rigHealth(), plan: [`POST ${o.glbPath} → ${url}/rig (UniRig skeleton + Blender weights)`, `save rigged .${fmt}`], estimatedCostUsd: 0, note: 'Local GPU rig is $0. Re-run with dryRun:false.' };
+  }
+  const buf = await readFile(o.glbPath);
+  const form = new FormData();
+  form.append('mesh', new Blob([new Uint8Array(buf)], { type: 'model/gltf-binary' }), basename(o.glbPath));
+  form.append('faces_target', String(o.facesTarget ?? 8000));
+  form.append('fmt', fmt);
+  const res = await fetch(`${url}/rig`, { method: 'POST', body: form, signal: AbortSignal.timeout(600_000) });
+  if (!res.ok) throw new Error(`rig service ${res.status} at ${url}: ${await res.text().catch(() => '')}`.trim());
+  const out = Buffer.from(await res.arrayBuffer());
+  const path = await save(`${slug(o.name || basename(o.glbPath).replace(/\.[^.]+$/, ''))}-rigged.${fmt}`, out);
+  return { dryRun: false, path, fmt, bytes: out.length, costUsd: 0 };
+}
+
 async function mkdtempDir(): Promise<string> {
   const { mkdtemp } = await import('node:fs/promises');
   return mkdtemp(join(tmpdir(), 'ggm-'));
+}
+
+// --- depth relief (single-image Depth Pro → relief mesh on the LAN GPU box) ---
+const reliefUrl = () => (process.env.GROK_GAME_RELIEF_URL || 'http://192.168.1.123:8079').replace(/\/$/, '');
+
+export async function reliefHealth(): Promise<any> {
+  const url = reliefUrl();
+  try {
+    const r = await fetch(`${url}/health`, { signal: AbortSignal.timeout(5000) });
+    return r.ok ? { url, ...(await r.json() as Record<string, unknown>) } : { url, status: 'error', code: r.status };
+  } catch (e: any) { return { url, status: 'unreachable', error: e.message }; }
+}
+
+/**
+ * Single-image → relief mesh GLB.
+ * Depth Pro estimates metric depth + focal length; pixels are back-projected to a point cloud,
+ * meshed as a displacement grid, and the source image is projected as the UV texture.
+ * Best for terrain, backdrops, façades, props seen from one side.
+ */
+export async function generateRelief(o: {
+  brief?: string; imagePath?: string; name?: string;
+  gridStep?: number; zScale?: number; textureSize?: number; dryRun?: boolean;
+}) {
+  const dry = o.dryRun !== false;
+  const url = reliefUrl();
+  if (dry) {
+    return {
+      dryRun: true,
+      service: await reliefHealth(),
+      plan: [
+        o.imagePath ? 'use provided image as seed' : 'Grok: generate a seed image from the brief on a plain background',
+        `POST image → ${url}/relief (Depth Pro → back-project → displacement grid → GLB)`,
+        'save the returned textured relief GLB to the output dir',
+      ],
+      estimatedCostUsd: o.imagePath ? 0 : UNIT.image,
+      note: 'Local GPU relief is $0. Re-run with dryRun:false to build.',
+    };
+  }
+
+  let imgPath: string;
+  let costUsd = 0;
+  if (o.imagePath) {
+    imgPath = o.imagePath;
+  } else if (o.brief) {
+    const seedPrompt = `${o.brief}, a single object or scene centered and fully visible, even soft studio lighting, a plain neutral background, no text`;
+    const img = await generateImage(seedPrompt, { name: `${slug(o.name || o.brief.slice(0, 24))}-seed` });
+    imgPath = img.path;
+    costUsd += img.costUsd ?? UNIT.image;
+  } else throw new Error('provide brief or imagePath');
+
+  const form = new FormData();
+  const buf = await readFile(imgPath);
+  form.append('image', new Blob([new Uint8Array(buf)], { type: 'image/png' }), basename(imgPath));
+  form.append('grid_step', String(o.gridStep ?? 4));
+  form.append('z_scale', String(o.zScale ?? 1.0));
+  form.append('texture_size', String(o.textureSize ?? 1024));
+
+  const res = await fetch(`${url}/relief`, { method: 'POST', body: form, signal: AbortSignal.timeout(120_000) });
+  if (!res.ok) throw new Error(`relief service ${res.status} at ${url}: ${await res.text().catch(() => '')}`.trim());
+  const glb = Buffer.from(await res.arrayBuffer());
+  const path = await save(`${slug(o.name || o.brief || 'relief')}-relief.glb`, glb);
+  return { dryRun: false, path, seedImage: imgPath, bytes: glb.length, costUsd };
 }
