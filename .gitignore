@@ -2,3 +2,29 @@ node_modules/
 out/
 config.json
 *.log
+
+# macOS
+.DS_Store
+
+# local collab/session state
+.collab/
+
+# spike: keep source scripts, ignore generated artifacts
+spike/**/*.db
+spike/**/*.db-wal
+spike/**/*.db-shm
+spike/**/*.mp4
+spike/**/*.glb
+spike/**/*.npy
+spike/**/*.png
+spike/**/*.jpg
+spike/**/*.jpeg
+spike/**/*.ply
+spike/**/*.obj
+spike/**/*.wav
+spike/**/*.ogg
+spike/**/*.mp3
+spike/**/*.gif
+spike/**/*.bin
+spike/work/
+spike/work_line/
